@@ -9,6 +9,13 @@ def _validate_password_bytes(value: str) -> str:
     return value
 
 
+def _validate_password_strength(value: str) -> str:
+    _validate_password_bytes(value)
+    if not any(c.isalpha() for c in value) or not any(c.isdigit() for c in value):
+        raise ValueError('Password must contain both letters and numbers')
+    return value
+
+
 class CourseCreate(BaseModel):
     course_code: str = Field(..., max_length=20)
     course_title: str = Field(..., max_length=200)
@@ -41,7 +48,7 @@ class EnrollmentRequest(BaseModel):
 
     @field_validator('password')
     def validate_password_bytes(cls, value: str) -> str:
-        return _validate_password_bytes(value)
+        return _validate_password_strength(value)
     embedding:       list[float] = Field(..., min_length=1024, max_length=1024)
     iris_embedding:  Optional[list[float]] = None   # 25-dim iris descriptor (supplementary)
     consent_given:   bool

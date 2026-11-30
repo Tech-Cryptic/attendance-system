@@ -1,12 +1,10 @@
 import hmac
 import hashlib
-import os
 import json
-from dotenv import load_dotenv
 
-load_dotenv()
+from app.config import HMAC_KEY as _HMAC_KEY
 
-HMAC_KEY = os.getenv("HMAC_KEY").encode()
+HMAC_KEY = _HMAC_KEY.encode()
 
 
 def sign_qr_payload(matric_number: str, course_code: str) -> dict:

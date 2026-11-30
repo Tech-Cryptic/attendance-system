@@ -70,6 +70,9 @@ export async function getEmbedding(matric_number) {
  * This scopes the cosine-similarity search to enrolled students only.
  */
 export async function getEmbeddingsByCourse(course_code) {
+  // Prefer the v2 biometricStore cache; fall back to the legacy table.
+  const cached = await db.biometricStore.where('course_code').equals(course_code).toArray()
+  if (cached.length > 0) return cached
   return db.embeddings.where('course_code').equals(course_code).toArray()
 }
 
@@ -177,9 +180,10 @@ export async function getAppState(key) {
  * student data should be cleared from shared/borrowed devices).
  */
 export async function clearLocalData() {
-  await db.transaction('rw', db.students, db.embeddings, db.sessions, db.attendanceQueue, async () => {
+  await db.transaction('rw', db.students, db.embeddings, db.biometricStore, db.sessions, db.attendanceQueue, async () => {
     await db.students.clear()
     await db.embeddings.clear()
+    await db.biometricStore.clear()
     // Keep sessions and queue, they may have unsynced records
   })
 }

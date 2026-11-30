@@ -17,8 +17,6 @@ backend/**/__pycache__/
 backend/**/*.pyc
 backend/.env
 backend/*.egg-info/
-/backend/fix_name.py
-/backend/test_admin.py
 
 # -- Node / Frontend ---------------------------------------
 frontend/node_modules/
@@ -40,19 +38,14 @@ frontend/.env.*.local
 .env.local
 .env.production
 
-# -- Documents & Images (Dissertation files) ---------------
-*.docx
-*.pdf
-*.png
-*.webp
-*.zip
-*.txt
-*.yaml
-*.sql
-
-# Schema and idempotent migrations are source code, not documents.
-!backend/schema.sql
-!backend/requirements-dev.txt
-!backend/migrations/
-!backend/migrations/*.sql
+# -- Root dissertation artifacts ----------------------------
+# Scoped to the repository root so real source files (e.g. requirements.txt,
+# render.yaml, frontend icons, SQL migrations) are never accidentally ignored.
+/*.docx
+/*.pdf
+/*.png
+/*.webp
+/*.zip
+/*.txt
+/figures/
 

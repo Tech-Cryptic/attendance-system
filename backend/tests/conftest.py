@@ -15,6 +15,12 @@ import os
 import pytest
 from fastapi.testclient import TestClient
 
+# Point the app at an isolated test database *before* the app imports config.
+# `load_dotenv()` does not override existing environment variables, so this
+# wins when TEST_DATABASE_URL is provided.
+if os.getenv("TEST_DATABASE_URL"):
+    os.environ["DATABASE_URL"] = os.environ["TEST_DATABASE_URL"]
+
 # -- App import ----------------------------------------------------
 from app.main import app
 

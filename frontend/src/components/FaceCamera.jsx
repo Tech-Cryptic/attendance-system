@@ -19,6 +19,13 @@ const FaceCamera = forwardRef(function FaceCamera({
   const livenessMonitorRef = useRef(null)
   const rppgSamplerRef     = useRef(null)
 
+  // Keep the latest callback in a ref so the "load model once" effect does not
+  // need to re-run when the parent passes a new function identity.
+  const onModelLoadRef = useRef(onModelLoad)
+  useEffect(() => {
+    onModelLoadRef.current = onModelLoad
+  }, [onModelLoad])
+
   const [modelState, setModelState] = useState('idle')
   const [loadProgress, setLoadProgress] = useState(0)
   const [cameraState, setCameraState] = useState('off')
@@ -53,7 +60,7 @@ const FaceCamera = forwardRef(function FaceCamera({
     setModelState('loading')
     initHuman((loaded, total) => {
       setLoadProgress(total > 0 ? loaded / total : 0)
-      if (onModelLoad) onModelLoad({ loaded, total })
+      if (onModelLoadRef.current) onModelLoadRef.current({ loaded, total })
     })
       .then(() => setModelState('ready'))
       .catch(err => {
@@ -159,7 +166,7 @@ const FaceCamera = forwardRef(function FaceCamera({
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current)
     }
-  }, [cameraState, modelState, onDetect, onLivenessChange])
+  }, [cameraState, modelState, onDetect, onLivenessChange, width, height])
 
   const statusText = (() => {
     if (modelState === 'loading') {

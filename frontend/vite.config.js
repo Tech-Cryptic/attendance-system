@@ -30,8 +30,13 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        cleanupOutdatedCaches: true,
         navigateFallback: '/offline.html',
         navigateFallbackDenylist: [/^\/api/, /^\/health/],
+        // Only cache third-party static assets. Authenticated API responses are
+        // intentionally NOT cached here: a shared cache would leak one user's
+        // data to the next user on the same device. Offline state lives in
+        // IndexedDB (sync queue + embedding cache) instead.
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -42,16 +47,6 @@ export default defineConfig({
             urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
             handler: 'CacheFirst',
             options: { cacheName: 'gstatic-fonts-cache', expiration: { maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 } }
-          },
-          {
-            // API calls: NetworkFirst with offline fallback
-            urlPattern: ({ url }) => url.pathname.startsWith('/'),
-            handler: 'NetworkFirst',
-            options: {
-              cacheName: 'api-cache',
-              networkTimeoutSeconds: 10,
-              expiration: { maxEntries: 50, maxAgeSeconds: 60 * 60 * 24 }
-            }
           }
         ]
       }

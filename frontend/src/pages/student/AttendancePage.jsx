@@ -60,6 +60,16 @@ export default function AttendancePage() {
   const touchCapturer = useRef(null)
   const keystrokeCapturer = useRef(null)
 
+  // Latest-value refs keep the one-shot capture effect from re-running on every
+  // animation frame (liveness/rPPG update continuously).
+  const livenessRef = useRef(livenessStatus)
+  const rppgRef = useRef(rppgStatus)
+  const sessionDataRef = useRef(sessionData)
+  useEffect(() => { livenessRef.current = livenessStatus }, [livenessStatus])
+  useEffect(() => { rppgRef.current = rppgStatus }, [rppgStatus])
+  useEffect(() => { sessionDataRef.current = sessionData }, [sessionData])
+  const isProcessingRef = useRef(false)
+
   useEffect(() => {
     if (step !== 5) return
 
@@ -99,33 +109,7 @@ export default function AttendancePage() {
     }
   }, [])
 
-  useEffect(() => {
-    if (step !== 0 || manualEntry) return
-    if (!qrDivRef.current) return
-
-    const scanner = new Html5QrcodeScanner(
-      'qr-reader',
-      {
-        fps: 10,
-        qrbox: { width: 240, height: 240 },
-        rememberLastUsedCamera: true,
-        supportedScanTypes: [Html5QrcodeScanType.SCAN_TYPE_CAMERA],
-      },
-      false
-    )
-
-    scanner.render(
-      (text) => handleQRSuccess(text, scanner),
-      () => undefined
-    )
-    scannerRef.current = scanner
-
-    return () => {
-      scanner.clear().catch(() => {})
-    }
-  }, [step, manualEntry])
-
-  async function handleQRSuccess(text, scanner) {
+  const handleQRSuccess = useCallback(async (text, scanner) => {
     scanner?.clear().catch(() => {})
 
     try {
@@ -163,7 +147,33 @@ export default function AttendancePage() {
     } catch {
       setScanError('Invalid QR code. Please scan the lecturer\'s QR.')
     }
-  }
+  }, [user?.matric_number])
+
+  useEffect(() => {
+    if (step !== 0 || manualEntry) return
+    if (!qrDivRef.current) return
+
+    const scanner = new Html5QrcodeScanner(
+      'qr-reader',
+      {
+        fps: 10,
+        qrbox: { width: 240, height: 240 },
+        rememberLastUsedCamera: true,
+        supportedScanTypes: [Html5QrcodeScanType.SCAN_TYPE_CAMERA],
+      },
+      false
+    )
+
+    scanner.render(
+      (text) => handleQRSuccess(text, scanner),
+      () => undefined
+    )
+    scannerRef.current = scanner
+
+    return () => {
+      scanner.clear().catch(() => {})
+    }
+  }, [step, manualEntry, handleQRSuccess])
 
   function handleManualSubmit(e) {
     e.preventDefault()
@@ -184,14 +194,51 @@ export default function AttendancePage() {
     }
   }, [step])
 
+  const loadCourseEmbeddings = useCallback(async (courseCode) => {
+    const cached = await db.biometricStore
+      .where('course_code').equals(courseCode)
+      .toArray()
+
+    if (cached.length > 0) return cached
+
+    if (!navigator.onLine || !token) return []
+
+    try {
+      const res = await fetch(`${API_BASE}/courses/${courseCode}/embeddings`, {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+      if (!res.ok) return []
+      const data = await res.json()
+
+      const records = data.embeddings.map(e => ({
+        matric_number: e.matric_number,
+        full_name:     e.full_name,
+        course_code:   courseCode,
+        embedding:     e.embedding,
+        iris_embedding:e.iris_embedding,
+        high_similarity_flag: e.high_similarity_flag,
+        behavioural_profile: e.behavioural_profile,
+        cached_at:     Date.now(),
+      }))
+      await db.biometricStore.bulkPut(records)
+      return records
+    } catch {
+      return []
+    }
+  }, [token])
+
   useEffect(() => {
-    if (step !== 2 || isProcessing) return
+    if (step !== 2 || isProcessingRef.current) return
 
     async function captureAndMatch() {
+      isProcessingRef.current = true
       setIsProcessing(true)
       setMatchError('')
 
       try {
+        const session = sessionDataRef.current
+        if (!session) return
+
         const captured = []
         for (let i = 0; i < CAPTURE_FRAMES; i++) {
           await new Promise(r => setTimeout(r, 800))
@@ -204,11 +251,10 @@ export default function AttendancePage() {
             await new Promise(r => setTimeout(r, 300))
           }
         }
-        const courseEmbeddings = await loadCourseEmbeddings(sessionData.course_code)
+        const courseEmbeddings = await loadCourseEmbeddings(session.course_code)
 
         if (!courseEmbeddings || courseEmbeddings.length === 0) {
           setMatchError('No enrolled students found for this course. Is the course embedding cache up to date?')
-          setIsProcessing(false)
           return
         }
 
@@ -218,26 +264,24 @@ export default function AttendancePage() {
 
         if (!match || band === 'reject') {
           setMatchError(`Face not recognised (best similarity: ${(similarity * 100).toFixed(1)}%). Please re-enroll or try again.`)
-          setIsProcessing(false)
           return
         }
 
         if (band === 'uncertain') {
           setMatchError(`Low confidence match (${(similarity * 100).toFixed(1)}%). Please scan your QR code to confirm your identity.`)
-          setIsProcessing(false)
           return
         }
 
-        const livenessEAR  = livenessStatus?.ear    ?? null
-        const rppgScore    = rppgStatus?.score       ?? null
+        const livenessEAR  = livenessRef.current?.ear  ?? null
+        const rppgScore    = rppgRef.current?.score    ?? null
         const irisDistance = lastDetectionRef.current?.irisDescriptor ? 0 : null
 
         setMatchResult({ match, similarity, distance })
 
         const payload = {
-          session_id:          sessionData.session_id,
-          qr_payload:          sessionData.qr_payload,
-          qr_signature:        sessionData.qr_signature,
+          session_id:          session.session_id,
+          qr_payload:          session.qr_payload,
+          qr_signature:        session.qr_signature,
           embedding:           Array.from(probeEmbedding),
           liveness_ear_score:  livenessEAR,
           liveness_rppg_score: rppgScore,
@@ -257,12 +301,13 @@ export default function AttendancePage() {
       } catch (err) {
         setMatchError(err.message)
       } finally {
+        isProcessingRef.current = false
         setIsProcessing(false)
       }
     }
 
     captureAndMatch()
-  }, [step])
+  }, [step, loadCourseEmbeddings])
 
   async function handleBehaviouralVerify() {
     setIsProcessing(true)
@@ -322,39 +367,6 @@ export default function AttendancePage() {
       if (typingInputRef.current) keystrokeCapturer.current?.start(typingInputRef.current)
     } finally {
       setIsProcessing(false)
-    }
-  }
-
-  async function loadCourseEmbeddings(courseCode) {
-    const cached = await db.biometricStore
-      .where('course_code').equals(courseCode)
-      .toArray()
-
-    if (cached.length > 0) return cached
-
-    if (!navigator.onLine || !token) return []
-
-    try {
-      const res = await fetch(`${API_BASE}/courses/${courseCode}/embeddings`, {
-        headers: { Authorization: `Bearer ${token}` }
-      })
-      if (!res.ok) return []
-      const data = await res.json()
-
-      const records = data.embeddings.map(e => ({
-        matric_number: e.matric_number,
-        full_name:     e.full_name,
-        course_code:   courseCode,
-        embedding:     e.embedding,
-        iris_embedding:e.iris_embedding,
-        high_similarity_flag: e.high_similarity_flag,
-        behavioural_profile: e.behavioural_profile,
-        cached_at:     Date.now(),
-      }))
-      await db.biometricStore.bulkPut(records)
-      return records
-    } catch {
-      return []
     }
   }
 

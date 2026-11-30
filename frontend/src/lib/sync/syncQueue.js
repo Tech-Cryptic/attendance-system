@@ -1,4 +1,4 @@
-﻿import { API_BASE } from '../../lib/api'
+import { API_BASE } from '../../lib/api'
 /**
  * Sync Queue, Offline-First Attendance Sync Manager
  *
@@ -120,9 +120,13 @@ export async function drainQueue() {
       }
 
       try {
+        const token = localStorage.getItem('fa_token')
         const res = await fetch(`${API_BASE}/attendance/mark`, {
           method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
           body: JSON.stringify({
             session_id:          record.session_id,
             qr_payload:          record.qr_payload,

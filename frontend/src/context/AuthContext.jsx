@@ -1,4 +1,4 @@
-﻿import { createContext, useContext, useState, useEffect, useCallback } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import { API_BASE } from '../lib/api'
 
 
@@ -11,7 +11,12 @@ const AuthContext = createContext(null)
 function decodeJWT(token) {
   try {
     const payload = token.split('.')[1]
-    return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
+    if (!payload) return null
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const binary = atob(padded)
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0))
+    return JSON.parse(new TextDecoder().decode(bytes))
   } catch {
     return null
   }
@@ -87,6 +92,19 @@ export function AuthProvider({ children }) {
     setToken(null)
     setUser(null)
 
+    // Drop runtime caches that may contain another user's API responses, while
+    // keeping the app-shell precache and font caches intact for offline use.
+    if (typeof caches !== 'undefined') {
+      try {
+        const keys = await caches.keys()
+        await Promise.all(
+          keys
+            .filter(k => !k.includes('precache') && !k.includes('google-fonts') && !k.includes('gstatic'))
+            .map(k => caches.delete(k))
+        )
+      } catch { /* cache API unavailable */ }
+    }
+
     if (clearLocalDB) {
       const { clearLocalData } = await import('../lib/db/queries')
       await clearLocalData()
@@ -97,14 +115,14 @@ export function AuthProvider({ children }) {
    * Authenticated fetch wrapper, injects Bearer token automatically.
    */
   const authFetch = useCallback(async (path, options = {}) => {
-    const res = await fetch(`${API_BASE}${path}`, {
-      ...options,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options.headers ?? {}),
-        Authorization: `Bearer ${token}`,
-      },
-    })
+    const headers = {
+      ...(options.headers ?? {}),
+      Authorization: `Bearer ${token}`,
+    }
+    if (options.body != null && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json'
+    }
+    const res = await fetch(`${API_BASE}${path}`, { ...options, headers })
 
     if (res.status === 401) {
       logout()

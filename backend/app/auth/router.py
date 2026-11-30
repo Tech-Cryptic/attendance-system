@@ -1,17 +1,36 @@
+import logging
+
 import bcrypt
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Request
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional
 
 from app.db.database import get_connection, release_connection
 from app.auth.jwt import create_token, require_roles
+from app.security import is_rate_limited, reset_rate_limit
+
+logger = logging.getLogger("faceattend.auth")
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+# -- Rate limiting ----------------------------------------------
+LOGIN_ATTEMPT_LIMIT = 10      # attempts
+LOGIN_WINDOW_SECONDS = 300     # per 5 minutes, per IP + email
+LOGIN_IP_LIMIT = 100           # broader per-IP ceiling against spraying
+REGISTER_ATTEMPT_LIMIT = 30
+REGISTER_WINDOW_SECONDS = 300
 
 
 def _validate_password_bytes(value: str) -> str:
     if len(value.encode('utf-8')) > 72:
         raise ValueError('Password must be at most 72 bytes')
+    return value
+
+
+def _validate_password_strength(value: str) -> str:
+    _validate_password_bytes(value)
+    if not any(c.isalpha() for c in value) or not any(c.isdigit() for c in value):
+        raise ValueError('Password must contain both letters and numbers')
     return value
 
 
@@ -31,7 +50,7 @@ class RegisterRequest(BaseModel):
 
     @field_validator('password')
     def validate_password_bytes(cls, value: str) -> str:
-        return _validate_password_bytes(value)
+        return _validate_password_strength(value)
     full_name: str = Field(..., max_length=200)
     role: str = Field(..., pattern="^(admin|lecturer|student)$")
     linked_matric: Optional[str] = None   # required only for student role
@@ -52,17 +71,31 @@ def verify_password(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(plain.encode(), hashed.encode())
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
 # -- Routes ----------------------------------------------------
 
 @router.post("/login", response_model=TokenResponse)
-def login(req: LoginRequest):
-    try:
-        conn = get_connection()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Database connection error: {str(e)}")
+def login(req: LoginRequest, request: Request):
+    email = req.email.strip().lower()
+    client_ip = _client_ip(request)
+    rate_key = f"login:{client_ip}:{email}"
+    ip_key = f"login-ip:{client_ip}"
+    if (
+        is_rate_limited(ip_key, limit=LOGIN_IP_LIMIT, window_seconds=LOGIN_WINDOW_SECONDS)
+        or is_rate_limited(rate_key, limit=LOGIN_ATTEMPT_LIMIT, window_seconds=LOGIN_WINDOW_SECONDS)
+    ):
+        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again later.")
 
     try:
-        email = req.email.strip().lower()
+        conn = get_connection()
+    except Exception:
+        logger.exception("Login failed: database connection error")
+        raise HTTPException(status_code=503, detail="Service temporarily unavailable.")
+
+    try:
         cur = conn.cursor()
         try:
             cur.execute(
@@ -70,46 +103,17 @@ def login(req: LoginRequest):
                 "FROM users WHERE LOWER(email) = %s",
                 (email,)
             )
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Database query error (users table check): {str(e)}")
-            
+        except Exception:
+            logger.exception("Login query failed")
+            raise HTTPException(status_code=500, detail="Could not complete sign-in.")
+
         row = cur.fetchone()
         cur.close()
 
-        if not row:
-            import re
-            match = re.match(r"^lecturer([1-9]|[1-4][0-9]|50)@unilorin\.edu\.ng$", email)
-            if match and req.password == "Lecturer1234!":
-                num = match.group(1)
-                full_name = f"Lecturer {num}"
-                pw_hash = hash_password(req.password)
-                
-                cur = conn.cursor()
-                try:
-                    cur.execute(
-                        "INSERT INTO users (email, password_hash, role, full_name) "
-                        "VALUES (%s, %s, %s, %s) RETURNING id",
-                        (email, pw_hash, "lecturer", full_name)
-                    )
-                    new_id = cur.fetchone()[0]
-                    conn.commit()
-                    row = (new_id, email, pw_hash, "lecturer", full_name, None)
-                except Exception:
-                    conn.rollback()
-                    # Fallback in case of parallel insertion
-                    cur.execute(
-                        "SELECT id, email, password_hash, role, full_name, linked_matric "
-                        "FROM users WHERE LOWER(email) = %s",
-                        (email,)
-                    )
-                    row = cur.fetchone()
-                finally:
-                    cur.close()
-            else:
-                raise HTTPException(status_code=401, detail="Invalid email or password (no user found)")
-            
-        if not verify_password(req.password, row[2]):
-            raise HTTPException(status_code=401, detail="Invalid email or password (password mismatch)")
+        # Deliberately generic message: never reveal whether the account exists.
+        if not row or not verify_password(req.password, row[2]):
+            logger.info("Failed login attempt for %s from %s", email, client_ip)
+            raise HTTPException(status_code=401, detail="Invalid email or password")
 
         user_id, email, _, role, full_name, linked_matric = row
 
@@ -120,12 +124,14 @@ def login(req: LoginRequest):
             "full_name":     full_name,
             "matric_number": linked_matric,
         })
+        reset_rate_limit(rate_key)
 
         return TokenResponse(access_token=token, role=role, full_name=full_name)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
+    except Exception:
+        logger.exception("Unexpected login error")
+        raise HTTPException(status_code=500, detail="Could not complete sign-in.")
     finally:
         try:
             release_connection(conn)
@@ -136,9 +142,14 @@ def login(req: LoginRequest):
 @router.post("/register", status_code=201)
 def register(
     req: RegisterRequest,
+    request: Request,
     actor: dict = Depends(require_roles("admin"))    # only admin can create users
 ):
     """Admin-only: create a new user account (lecturer or student login)."""
+    rate_key = f"register:{_client_ip(request)}"
+    if is_rate_limited(rate_key, limit=REGISTER_ATTEMPT_LIMIT, window_seconds=REGISTER_WINDOW_SECONDS):
+        raise HTTPException(status_code=429, detail="Too many requests. Try again later.")
+
     if req.role == "student" and not req.linked_matric:
         raise HTTPException(status_code=400, detail="linked_matric is required for student accounts")
 
@@ -167,9 +178,10 @@ def register(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("User registration failed")
+        raise HTTPException(status_code=500, detail="Could not create account.")
     finally:
         release_connection(conn)
 

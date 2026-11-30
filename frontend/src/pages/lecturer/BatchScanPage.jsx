@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { initHuman, detectAndEmbedAll, matchEmbedding } from '../../lib/faceai/detector'
 import { batchConfig } from '../../lib/faceai/humanConfig'
 import { getEmbeddingsByCourse } from '../../lib/db/queries'
+import db from '../../lib/db/schema'
 import { toast } from '../../components/Toast'
 
 import { API_BASE } from '../../lib/api'
@@ -55,7 +56,32 @@ export default function BatchScanPage() {
         await human.load(batchConfig)
         humanRef.current = human
 
-        const embeddings = await getEmbeddingsByCourse(courseCode)
+        let embeddings = await getEmbeddingsByCourse(courseCode)
+
+        // Cache miss: fetch the course's face vectors from the API and persist
+        // them so the lecturer's device can also match offline afterwards.
+        if (!embeddings.length) {
+          const token = localStorage.getItem('fa_token')
+          try {
+            const res = await fetch(`${API_BASE}/courses/${courseCode}/embeddings`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+            })
+            if (res.ok) {
+              const data = await res.json()
+              embeddings = data.embeddings.map(e => ({
+                matric_number: e.matric_number,
+                full_name: e.full_name,
+                course_code: courseCode,
+                embedding: e.embedding,
+                iris_embedding: e.iris_embedding,
+                high_similarity_flag: e.high_similarity_flag,
+                cached_at: Date.now(),
+              }))
+              await db.biometricStore.bulkPut(embeddings)
+            }
+          } catch { /* offline: proceed with whatever is cached */ }
+        }
+
         setCourseEmbeddings(embeddings)
 
         stream = await navigator.mediaDevices.getUserMedia({

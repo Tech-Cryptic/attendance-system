@@ -108,6 +108,15 @@ def main():
         print(f"[seed] schema setup failed: {e}")
         sys.exit(1)
 
+    # Demo accounts, the demo course and the sample enrollment token must never
+    # be created automatically in production. They are opt-in for local dev.
+    if os.getenv("SEED_DEMO_ACCOUNTS", "0") != "1":
+        cur.close()
+        conn.close()
+        print("[seed] schema and migrations applied; demo accounts disabled "
+              "(set SEED_DEMO_ACCOUNTS=1 for local development).")
+        return
+
     print("[seed] accounts")
     user_ids = {}
     for acc in ACCOUNTS:

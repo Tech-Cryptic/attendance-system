@@ -1,3 +1,4 @@
+import logging
 import numpy as np
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,6 +12,7 @@ from app.models.schemas import (
 from app.qr.signing import sign_qr_payload
 
 router = APIRouter()
+logger = logging.getLogger("faceattend.enroll")
 
 # -- Similarity threshold for twin-flagging at enrollment time --
 # Calibrated against Section 3.5.2 / 3.6.3 (Euclidean in 1024-dim space)
@@ -196,7 +198,8 @@ def enroll_student(req: EnrollmentRequest):
         conn.rollback()
         if getattr(e, "pgcode", None) == "23505":
             raise HTTPException(status_code=409, detail="Email or account already registered")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Enrollment failed")
+        raise HTTPException(status_code=500, detail="Could not complete enrollment.")
     finally:
         release_connection(conn)
 
@@ -231,9 +234,10 @@ def update_behavioural_profile(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Behavioural profile update failed")
+        raise HTTPException(status_code=500, detail="Could not update behavioural profile.")
     finally:
         release_connection(conn)
 
@@ -249,6 +253,15 @@ def get_behavioural_profile(
     conn = get_connection()
     try:
         cur = conn.cursor()
+        if actor.get("role") == "lecturer":
+            cur.execute(
+                """SELECT 1 FROM course_enrollments ce
+                   JOIN courses c ON c.course_code = ce.course_code
+                   WHERE ce.matric_number = %s AND c.lecturer_id = %s""",
+                (matric_number, int(actor["sub"])),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="You do not teach this student")
         cur.execute(
             "SELECT behavioural_profile FROM students WHERE matric_number = %s",
             (matric_number,)

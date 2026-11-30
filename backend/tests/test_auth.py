@@ -43,23 +43,27 @@ class TestLogin:
         assert "full_name" in data
         assert data["role"] == "admin"
 
-    def test_login_auto_provision_lecturer(self, client):
-        """Typing lecturer1-50 with Lecturer1234! automatically provisions and logs in."""
+    def test_login_no_auto_provision(self, client):
+        """Unknown accounts must never be silently created on login."""
+        import uuid
+        email = f"lecturer_{uuid.uuid4().hex[:10]}@unilorin.edu.ng"
         resp = client.post("/auth/login", json={
-            "email": "lecturer42@unilorin.edu.ng",
-            "password": "Lecturer1234!"
+            "email": email,
+            "password": "Lecturer1234!",
         })
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["role"] == "lecturer"
-        assert data["full_name"] == "Lecturer 42"
-        
-        # Subsequent login should also succeed without error
-        resp2 = client.post("/auth/login", json={
-            "email": "lecturer42@unilorin.edu.ng",
-            "password": "Lecturer1234!"
-        })
-        assert resp2.status_code == 200
+        if resp.status_code == 503:
+            pytest.skip("Database not available")
+        assert resp.status_code == 401
+
+    def test_login_rate_limited(self, client):
+        """Repeated failed attempts for one identity eventually return 429."""
+        import uuid
+        email = f"ratelimit_{uuid.uuid4().hex[:10]}@unilorin.edu.ng"
+        statuses = [
+            client.post("/auth/login", json={"email": email, "password": "WrongPass123!"}).status_code
+            for _ in range(12)
+        ]
+        assert 429 in statuses
 
 
 class TestRegister:

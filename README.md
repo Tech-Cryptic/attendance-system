@@ -16,6 +16,10 @@ Live app: https://faceattend-bc91.onrender.com
 
 ## Demo accounts
 
+Demo accounts are **only created when `SEED_DEMO_ACCOUNTS=1`** (set in
+`backend/.env.example` for local development). Production deployments leave it
+unset, so no known-credential accounts are ever seeded.
+
 | Role | Email | Password |
 |---|---|---|
 | Admin | `admin@unilorin.edu.ng` | `Admin1234!` |
@@ -71,6 +75,7 @@ Backend variables are documented in `backend/.env.example`:
 - `FRONTEND_URL`: base URL used in exemption links.
 - `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL`: optional LLM review settings.
 - `SHOW_SEED_SUMMARY`: set to `0` in production to keep demo credentials and enrollment tokens out of startup logs.
+- `SEED_DEMO_ACCOUNTS`: set to `1` locally to create demo accounts; must be `0`/unset in production.
 
 Frontend uses `VITE_API_URL` for local development. In production it is unset so the API shares the deployed origin.
 

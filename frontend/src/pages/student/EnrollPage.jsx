@@ -174,10 +174,17 @@ export default function EnrollPage() {
   }, [step])
 
   // Step 4: Capture embeddings
+  const isCapturingRef = useRef(false)
+  const handleSubmitRef = useRef(null)
   useEffect(() => {
-    if (step !== 3 || isCapturing) return
+    handleSubmitRef.current = handleSubmit
+  })
+
+  useEffect(() => {
+    if (step !== 3 || isCapturingRef.current) return
 
     async function runCapture() {
+      isCapturingRef.current = true
       setIsCapturing(true)
       const collected = []
 
@@ -197,9 +204,10 @@ export default function EnrollPage() {
       }
 
       setIsCapturing(false)
+      isCapturingRef.current = false
 
       // Auto-submit
-      await handleSubmit(collected)
+      await handleSubmitRef.current(collected)
     }
 
     runCapture()
@@ -527,7 +535,7 @@ export default function EnrollPage() {
                   {submitError && (
                     <div className="alert alert-danger">
                       <span>{submitError}</span>
-                      <button className="btn btn-sm btn-ghost" onClick={() => { setCaptureProgress(0); setIsCapturing(false); setStep(3) }}>
+                      <button className="btn btn-sm btn-ghost" disabled={isCapturing} onClick={() => { setCaptureProgress(0); setIsCapturing(false); setStep(3) }}>
                         Retry
                       </button>
                     </div>

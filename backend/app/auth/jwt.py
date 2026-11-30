@@ -1,15 +1,9 @@
-import os
 import jwt
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from dotenv import load_dotenv
 
-load_dotenv()
-
-JWT_SECRET    = os.getenv("JWT_SECRET")
-JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-JWT_EXPIRY    = int(os.getenv("JWT_EXPIRY_MINUTES", 60))
+from app.config import JWT_SECRET, JWT_ALGORITHM, JWT_EXPIRY_MINUTES as JWT_EXPIRY
 
 bearer_scheme = HTTPBearer()
 

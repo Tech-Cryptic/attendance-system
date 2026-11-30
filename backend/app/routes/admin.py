@@ -4,7 +4,8 @@ Requires admin role JWT on every route.
 """
 import csv
 import io
-from fastapi import APIRouter, HTTPException, Depends
+import logging
+from fastapi import APIRouter, HTTPException, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -12,12 +13,25 @@ from app.db.database import get_connection, release_connection
 from app.auth.jwt import require_roles
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+logger = logging.getLogger("faceattend.admin")
+
+
+def _csv_safe(value) -> str:
+    """Neutralise spreadsheet formula injection in exported cells."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 # -- Students -------------------------------------------------
 
 @router.get("/students")
-def list_students(actor: dict = Depends(require_roles("admin"))):
+def list_students(
+    actor: dict = Depends(require_roles("admin")),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+):
     conn = get_connection()
     try:
         cur = conn.cursor()
@@ -25,7 +39,9 @@ def list_students(actor: dict = Depends(require_roles("admin"))):
             """SELECT matric_number, full_name, enrolled_at,
                       high_similarity_flag, flagged_pair_matric, consent_version
                FROM students
-               ORDER BY enrolled_at DESC"""
+               ORDER BY enrolled_at DESC
+               LIMIT %s OFFSET %s""",
+            (limit, offset),
         )
         rows = cur.fetchall()
         cur.close()
@@ -147,9 +163,10 @@ def create_course(
         }
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -187,9 +204,10 @@ def regenerate_enrollment_link(
         }
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -235,9 +253,10 @@ def delete_course(
         return
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -280,9 +299,10 @@ def update_course(
         return {"course_code": code, "updated": True}
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -305,7 +325,11 @@ def list_lecturers(actor: dict = Depends(require_roles("admin"))):
 
 
 @router.get("/users")
-def list_users(actor: dict = Depends(require_roles("admin"))):
+def list_users(
+    actor: dict = Depends(require_roles("admin")),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+):
     """Admin-only: list all registered user accounts (admins, lecturers, students)."""
     conn = get_connection()
     try:
@@ -313,7 +337,9 @@ def list_users(actor: dict = Depends(require_roles("admin"))):
         cur.execute(
             """SELECT id, email, role, full_name, linked_matric, created_at
                FROM users
-               ORDER BY created_at DESC"""
+               ORDER BY created_at DESC
+               LIMIT %s OFFSET %s""",
+            (limit, offset),
         )
         rows = cur.fetchall()
         cur.close()
@@ -328,8 +354,9 @@ def list_users(actor: dict = Depends(require_roles("admin"))):
             }
             for r in rows
         ]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to list users")
+        raise HTTPException(status_code=500, detail="Could not list users.")
     finally:
         release_connection(conn)
 
@@ -381,9 +408,10 @@ def delete_user(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -462,8 +490,13 @@ def update_user(
                 raise HTTPException(status_code=409, detail="Matric number already linked to another account")
             updates.append("linked_matric = %s"); values.append(body.linked_matric.strip() or None)
         if body.password      is not None and body.password.strip():
+            raw = body.password
+            if len(raw.encode("utf-8")) > 72:
+                raise HTTPException(status_code=400, detail="Password must be at most 72 bytes")
+            if not any(c.isalpha() for c in raw) or not any(c.isdigit() for c in raw):
+                raise HTTPException(status_code=400, detail="Password must contain both letters and numbers")
             import bcrypt
-            hashed = bcrypt.hashpw(body.password.encode(), bcrypt.gensalt(rounds=12)).decode()
+            hashed = bcrypt.hashpw(raw.encode(), bcrypt.gensalt(rounds=12)).decode()
             updates.append("password_hash = %s"); values.append(hashed)
 
         if not updates:
@@ -476,9 +509,10 @@ def update_user(
         return {"id": user_id, "updated": True}
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -487,21 +521,30 @@ def update_user(
 
 @router.get("/export/attendance.csv")
 def export_attendance_csv(actor: dict = Depends(require_roles("admin", "lecturer"))):
-    """Download all attendance records as CSV."""
+    """Download attendance records. Lecturers only see their own courses."""
+    is_admin = actor.get("role") == "admin"
+    where_sql = ""
+    params = ()
+    if not is_admin:
+        where_sql = "WHERE c.lecturer_id = %s"
+        params = (int(actor["sub"]),)
+
     conn = get_connection()
     try:
         cur = conn.cursor()
         cur.execute(
-            """SELECT ar.matric_number, st.full_name, ar.session_id,
-                      s.course_code, c.course_title,
-                      ar.matched_at, ar.similarity_distance,
-                      ar.liveness_ear_score, ar.liveness_rppg_score,
-                      ar.method, ar.synced_from_client
-               FROM attendance_records ar
-               JOIN students st ON st.matric_number = ar.matric_number
-               JOIN sessions s  ON s.session_id     = ar.session_id
-               JOIN courses c   ON c.course_code     = s.course_code
-               ORDER BY ar.matched_at DESC"""
+            f"""SELECT ar.matric_number, st.full_name, ar.session_id,
+                       s.course_code, c.course_title,
+                       ar.matched_at, ar.similarity_distance,
+                       ar.liveness_ear_score, ar.liveness_rppg_score,
+                       ar.method, ar.synced_from_client
+                FROM attendance_records ar
+                JOIN students st ON st.matric_number = ar.matric_number
+                JOIN sessions s  ON s.session_id     = ar.session_id
+                JOIN courses c   ON c.course_code     = s.course_code
+                {where_sql}
+                ORDER BY ar.matched_at DESC""",
+            params,
         )
         rows = cur.fetchall()
         cur.close()
@@ -517,13 +560,13 @@ def export_attendance_csv(actor: dict = Depends(require_roles("admin", "lecturer
         ])
         for r in rows:
             writer.writerow([
-                r[0], r[1], str(r[2]),
-                r[3], r[4],
+                _csv_safe(r[0]), _csv_safe(r[1]), _csv_safe(str(r[2])),
+                _csv_safe(r[3]), _csv_safe(r[4]),
                 r[5].isoformat() if r[5] else "",
                 f"{r[6]:.4f}" if r[6] is not None else "",
                 f"{r[7]:.3f}" if r[7] is not None else "",
                 f"{r[8]:.3f}" if r[8] is not None else "",
-                r[9], str(r[10])
+                _csv_safe(r[9]), _csv_safe(str(r[10]))
             ])
         output.seek(0)
 
@@ -556,8 +599,8 @@ def export_students_csv(actor: dict = Depends(require_roles("admin"))):
         writer.writerow(["Matric Number", "Full Name", "Enrolled At",
                          "Similarity Flag", "Flagged Pair"])
         for r in rows:
-            writer.writerow([r[0], r[1], r[2].isoformat() if r[2] else "",
-                             r[3], r[4] or ""])
+            writer.writerow([_csv_safe(r[0]), _csv_safe(r[1]), r[2].isoformat() if r[2] else "",
+                             r[3], _csv_safe(r[4] or "")])
         output.seek(0)
 
         return StreamingResponse(
@@ -609,75 +652,9 @@ def create_token_admin(
                 "matric_number": matric, "expires_at": expires.isoformat()}
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Admin request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
-
-
-# -- Lecturer: sessions + courses ------------------------------
-
-from fastapi import APIRouter as _AR
-lecturer_router = _AR(prefix="/lecturer", tags=["lecturer"])
-
-
-@lecturer_router.get("/sessions")
-def get_lecturer_sessions(actor: dict = Depends(require_roles("lecturer", "admin"))):
-    """Return sessions created by this lecturer."""
-    lecturer_id = int(actor["sub"])
-    conn = get_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT s.session_id, s.course_code, s.started_at, s.expires_at,
-                      s.ended_at, s.active,
-                      COUNT(ar.id) as attendance_count
-               FROM sessions s
-               LEFT JOIN attendance_records ar ON ar.session_id = s.session_id
-               WHERE s.lecturer_id = %s
-               GROUP BY s.session_id
-               ORDER BY s.started_at DESC""",
-            (lecturer_id,)
-        )
-        rows = cur.fetchall()
-        cur.close()
-        return [
-            {
-                "session_id":       str(r[0]),
-                "course_code":      r[1],
-                "started_at":       r[2].isoformat(),
-                "expires_at":       r[3].isoformat(),
-                "ended_at":         r[4].isoformat() if r[4] else None,
-                "active":           r[5],
-                "attendance_count": r[6],
-            }
-            for r in rows
-        ]
-    finally:
-        release_connection(conn)
-
-
-@lecturer_router.get("/courses")
-def get_lecturer_courses(actor: dict = Depends(require_roles("lecturer", "admin"))):
-    """Return courses assigned to this lecturer."""
-    lecturer_id = int(actor["sub"])
-    conn = get_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            """SELECT c.course_code, c.course_title,
-                      COUNT(DISTINCT ce.matric_number) as enrolled_count
-               FROM courses c
-               LEFT JOIN course_enrollments ce ON ce.course_code = c.course_code
-               WHERE c.lecturer_id = %s
-               GROUP BY c.course_code
-               ORDER BY c.course_code""",
-            (lecturer_id,)
-        )
-        rows = cur.fetchall()
-        cur.close()
-        return [{"course_code": r[0], "course_title": r[1], "enrolled_count": r[2]} for r in rows]
-    finally:
-        release_connection(conn)
-

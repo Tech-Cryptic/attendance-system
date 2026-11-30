@@ -46,10 +46,16 @@ class TestSessionCreate:
 
     def test_create_session_valid(self, client, lecturer_token, admin_token):
         """Create a valid session: 200, returns signed QR payload."""
-        # Ensure course exists
+        # Ensure course exists and is assigned to the test lecturer (a lecturer
+        # may only open sessions for courses they teach).
         client.post("/admin/courses",
             headers=auth_header(admin_token),
             json={"course_code": FAKE_COURSE_CODE, "course_title": "Test Course"}
+        )
+        me = client.get("/auth/me", headers=auth_header(lecturer_token)).json()
+        client.patch(f"/admin/courses/{FAKE_COURSE_CODE}",
+            headers=auth_header(admin_token),
+            json={"lecturer_id": int(me["sub"])}
         )
         resp = client.post("/sessions",
             headers=auth_header(lecturer_token),
@@ -63,7 +69,6 @@ class TestSessionCreate:
         assert "qr_payload" in data
         assert "qr_signature" in data
         assert "expires_at" in data
-        return data  # used by downstream tests
 
 
 class TestSessionGet:
@@ -80,9 +85,9 @@ class TestSessionGet:
 
 
 class TestAttendanceMark:
-    def test_mark_invalid_qr_signature(self, client):
+    def test_mark_invalid_qr_signature(self, client, student_token):
         """Tampered QR: 403."""
-        resp = client.post("/attendance/mark", json={
+        resp = client.post("/attendance/mark", headers=auth_header(student_token), json={
             "session_id": "00000000-0000-0000-0000-000000000000",
             "qr_payload": "tampered_payload",
             "qr_signature": "not_a_real_signature",
@@ -91,9 +96,9 @@ class TestAttendanceMark:
         })
         assert resp.status_code == 403
 
-    def test_mark_missing_embedding(self, client):
+    def test_mark_missing_embedding(self, client, student_token):
         """Missing embedding: 422 validation error."""
-        resp = client.post("/attendance/mark", json={
+        resp = client.post("/attendance/mark", headers=auth_header(student_token), json={
             "session_id": "00000000-0000-0000-0000-000000000000",
             "qr_payload": "p",
             "qr_signature": "s",
@@ -101,9 +106,9 @@ class TestAttendanceMark:
         })
         assert resp.status_code == 422
 
-    def test_mark_wrong_embedding_length(self, client):
+    def test_mark_wrong_embedding_length(self, client, student_token):
         """Embedding with wrong dimension: 422."""
-        resp = client.post("/attendance/mark", json={
+        resp = client.post("/attendance/mark", headers=auth_header(student_token), json={
             "session_id": "some-id",
             "qr_payload": "p",
             "qr_signature": "s",
@@ -165,23 +170,21 @@ class TestCourseEmbeddings:
         resp = client.get(f"/courses/{FAKE_COURSE_CODE}/embeddings")
         assert resp.status_code in (401, 403)
 
-    def test_embeddings_returns_list(self, client, lecturer_token):
-        """Authenticated request returns embeddings structure."""
+    def test_embeddings_returns_list(self, client, admin_token):
+        """Authenticated admin request returns embeddings structure."""
         resp = client.get(f"/courses/{FAKE_COURSE_CODE}/embeddings",
-                          headers=auth_header(lecturer_token))
-        # 200 with empty list OR 404 if course doesn't exist in test DB
-        assert resp.status_code in (200, 404)
-        if resp.status_code == 200:
-            data = resp.json()
-            assert "course_code" in data
-            assert "embeddings" in data
-            assert isinstance(data["embeddings"], list)
+                          headers=auth_header(admin_token))
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "course_code" in data
+        assert "embeddings" in data
+        assert isinstance(data["embeddings"], list)
 
 
 class TestSyncBatch:
-    def test_sync_empty_batch(self, client):
+    def test_sync_empty_batch(self, client, student_token):
         """Empty records list: accepted, returns 0 synced."""
-        resp = client.post("/attendance/sync", json={
+        resp = client.post("/attendance/sync", headers=auth_header(student_token), json={
             "records": [],
             "client_uuid": "test-client-001"
         })
@@ -190,9 +193,9 @@ class TestSyncBatch:
         assert data["synced"] == 0
         assert data["failed"] == 0
 
-    def test_sync_invalid_records(self, client):
+    def test_sync_invalid_records(self, client, student_token):
         """Records with tampered QR: all fail gracefully."""
-        resp = client.post("/attendance/sync", json={
+        resp = client.post("/attendance/sync", headers=auth_header(student_token), json={
             "client_uuid": "test-client-001",
             "records": [{
                 "session_id": "00000000-0000-0000-0000-000000000000",
@@ -222,7 +225,7 @@ class TestHealthAndRoot:
             assert "status" in data
 
     def test_health_endpoint(self, client):
-        """Health endpoint returns status."""
+        """Health endpoint returns status (503 when DB is unavailable)."""
         resp = client.get("/health")
-        assert resp.status_code == 200
+        assert resp.status_code in (200, 503)
         assert "status" in resp.json()

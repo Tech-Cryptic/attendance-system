@@ -21,6 +21,8 @@ GET /attendance/session/{session_id}/status
 """
 
 from datetime import datetime, timezone, timedelta
+import logging
+
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
@@ -29,6 +31,7 @@ from app.db.database import get_connection, release_connection
 from app.auth.jwt import require_roles
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
+logger = logging.getLogger("faceattend.batch")
 
 FALLBACK_WINDOW_MINUTES = 15   # fallback QR valid for 15 minutes after release
 
@@ -78,17 +81,19 @@ def submit_batch_attendance(
 
         # Validate session
         cur.execute(
-            "SELECT session_id, course_code, active, expires_at FROM sessions WHERE session_id = %s",
+            "SELECT session_id, course_code, active, expires_at, lecturer_id FROM sessions WHERE session_id = %s",
             (req.session_id,)
         )
         session = cur.fetchone()
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        session_id, course_code, active, expires_at = session
+        session_id, course_code, active, expires_at, lecturer_id = session
         if not active:
             raise HTTPException(status_code=400, detail="Session is no longer active")
         if expires_at < datetime.now(timezone.utc):
             raise HTTPException(status_code=400, detail="Session has expired")
+        if actor.get("role") != "admin" and lecturer_id != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not own this session")
 
         inserted = []
         skipped  = []
@@ -104,26 +109,27 @@ def submit_batch_attendance(
                 skipped.append({"matric_number": rec.matric_number, "reason": "not enrolled in course"})
                 continue
 
-            # Insert: skip if already marked (UNIQUE constraint)
-            try:
-                cur.execute(
-                    """INSERT INTO attendance_records
-                       (matric_number, session_id, matched_at, similarity_distance,
-                        liveness_ear_score, liveness_rppg_score,
-                        method, confidence_band, synced_from_client, client_uuid)
-                       VALUES (%s, %s, %s, %s, %s, %s, 'batch_face', %s, FALSE, %s)""",
-                    (
-                        rec.matric_number, req.session_id, now,
-                        rec.similarity_distance,
-                        rec.liveness_ear_score, rec.liveness_rppg_score,
-                        rec.confidence_band, req.client_uuid
-                    )
+            # ON CONFLICT avoids aborting the whole transaction on duplicates
+            # (a rollback here would discard every record inserted so far).
+            cur.execute(
+                """INSERT INTO attendance_records
+                   (matric_number, session_id, matched_at, similarity_distance,
+                    liveness_ear_score, liveness_rppg_score,
+                    method, confidence_band, synced_from_client, client_uuid)
+                   VALUES (%s, %s, %s, %s, %s, %s, 'batch_face', %s, FALSE, %s)
+                   ON CONFLICT (matric_number, session_id) DO NOTHING
+                   RETURNING id""",
+                (
+                    rec.matric_number, req.session_id, now,
+                    rec.similarity_distance,
+                    rec.liveness_ear_score, rec.liveness_rppg_score,
+                    rec.confidence_band, req.client_uuid
                 )
+            )
+            if cur.fetchone():
                 inserted.append(rec.matric_number)
-            except Exception:
-                conn.rollback()
+            else:
                 skipped.append({"matric_number": rec.matric_number, "reason": "already marked"})
-                continue
 
         # Update session batch scan stats
         cur.execute(
@@ -148,9 +154,10 @@ def submit_batch_attendance(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Batch attendance request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -171,17 +178,19 @@ def release_fallback_qr(
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT session_id, active, batch_scan_done FROM sessions WHERE session_id = %s",
+            "SELECT session_id, active, batch_scan_done, lecturer_id FROM sessions WHERE session_id = %s",
             (req.session_id,)
         )
         session = cur.fetchone()
         if not session:
             raise HTTPException(status_code=404, detail="Session not found")
-        _, active, batch_done = session
+        _, active, batch_done, lecturer_id = session
         if not active:
             raise HTTPException(status_code=400, detail="Session is not active")
         if not batch_done:
             raise HTTPException(status_code=400, detail="Run batch scan before releasing fallback")
+        if actor.get("role") != "admin" and lecturer_id != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not own this session")
 
         now = datetime.now(timezone.utc)
         fallback_expires = now + timedelta(minutes=FALLBACK_WINDOW_MINUTES)
@@ -205,9 +214,10 @@ def release_fallback_qr(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Batch attendance request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -227,7 +237,7 @@ def claim_fallback_attendance(
       - student NOT already marked present
     """
     # Students can only claim for themselves
-    if actor.get("matric") != req.matric_number:
+    if actor.get("matric_number") != req.matric_number:
         raise HTTPException(status_code=403, detail="You can only claim attendance for yourself")
 
     conn = get_connection()
@@ -282,9 +292,10 @@ def claim_fallback_attendance(
     except HTTPException:
         conn.rollback()
         raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Batch attendance request failed")
+        raise HTTPException(status_code=500, detail="Could not complete request.")
     finally:
         release_connection(conn)
 
@@ -307,14 +318,16 @@ def get_session_status(
         # Get session info
         cur.execute(
             """SELECT course_code, active, batch_scan_done, batch_matched_count,
-                      fallback_released, fallback_expires_at
+                      fallback_released, fallback_expires_at, lecturer_id
                FROM sessions WHERE session_id = %s""",
             (session_id,)
         )
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Session not found")
-        course_code, active, batch_done, batch_count, fallback_released, fallback_expires = row
+        course_code, active, batch_done, batch_count, fallback_released, fallback_expires, lecturer_id = row
+        if actor.get("role") != "admin" and lecturer_id != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not own this session")
 
         # All enrolled students
         cur.execute(
@@ -355,7 +368,8 @@ def get_session_status(
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        logger.exception("Failed to load session status")
+        raise HTTPException(status_code=500, detail="Could not load session status.")
     finally:
         release_connection(conn)

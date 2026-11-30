@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import AppShell from '../../components/AppShell'
 import { useAuth } from '../../context/AuthContext'
@@ -22,6 +22,13 @@ export default function StudentDashboard() {
   const [fallbackQRs, setFallbackQRs] = useState({})
   const [courseStats, setCourseStats] = useState([])
 
+  // Refs avoid re-running the dashboard fetch loop every time a fallback QR is
+  // generated or the user object identity changes.
+  const fallbackQRsRef = useRef(fallbackQRs)
+  const userMatricRef = useRef(user?.matric_number)
+  useEffect(() => { fallbackQRsRef.current = fallbackQRs }, [fallbackQRs])
+  useEffect(() => { userMatricRef.current = user?.matric_number }, [user?.matric_number])
+
   useEffect(() => {
     async function load() {
       try {
@@ -42,11 +49,11 @@ export default function StudentDashboard() {
           const sessions = await res.json()
           setFallbackSessions(sessions)
           for (const s of sessions) {
-            if (!fallbackQRs[s.session_id]) {
+            if (!fallbackQRsRef.current[s.session_id]) {
               const payload = JSON.stringify({
                 type: 'fallback_qr',
                 session_id: s.session_id,
-                matric: user?.matric_number,
+                matric: userMatricRef.current,
                 ts: Date.now(),
               })
               const url = await QRCode.toDataURL(payload, {

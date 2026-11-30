@@ -195,10 +195,13 @@ class TestAdminUsers:
 
     def test_delete_user_lecturer(self, client, admin_token):
         """Admin can delete a lecturer account, course assignment set to null."""
+        import uuid
+        suffix = uuid.uuid4().hex[:8]
+        email = f"temp_lec_{suffix}@unilorin.edu.ng"
         reg_resp = client.post("/auth/register",
             headers=auth_header(admin_token),
             json={
-                "email": "temp_lec@unilorin.edu.ng",
+                "email": email,
                 "password": "TempLecturer123!",
                 "full_name": "Temporary Lecturer",
                 "role": "lecturer"
@@ -207,7 +210,7 @@ class TestAdminUsers:
         assert reg_resp.status_code == 201
         lec_id = reg_resp.json()["id"]
 
-        course_code = "TMP888"
+        course_code = f"TMP{suffix.upper()}"[:12]
         c_resp = client.post("/admin/courses",
             headers=auth_header(admin_token),
             json={

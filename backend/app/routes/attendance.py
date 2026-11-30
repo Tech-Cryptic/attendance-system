@@ -1,7 +1,7 @@
+import logging
 import secrets
 import uuid
 import numpy as np
-import json
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ from app.qr.signing import sign_session_payload, verify_session_payload
 from app.routes.presence import finalize_session
 
 router = APIRouter()
+logger = logging.getLogger("faceattend.attendance")
 
 # -- Cosine similarity (server-side verification) --------------
 def cosine_similarity(a: list, b: list) -> float:
@@ -163,10 +164,13 @@ def create_session(
     try:
         cur = conn.cursor()
 
-        # Verify course exists
-        cur.execute("SELECT course_code FROM courses WHERE course_code = %s", (req.course_code,))
-        if not cur.fetchone():
+        # Verify course exists and that this lecturer is allowed to use it
+        cur.execute("SELECT lecturer_id FROM courses WHERE course_code = %s", (req.course_code,))
+        course = cur.fetchone()
+        if not course:
             raise HTTPException(status_code=404, detail="Course not found")
+        if actor.get("role") != "admin" and course[0] != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not teach this course")
 
         started_at  = datetime.now(timezone.utc)
         expires_at  = started_at + timedelta(minutes=req.duration_minutes)
@@ -213,9 +217,10 @@ def create_session(
         )
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to create session")
+        raise HTTPException(status_code=500, detail="Could not create session.")
     finally:
         release_connection(conn)
 
@@ -230,32 +235,57 @@ def get_session(
         cur = conn.cursor()
         cur.execute(
             """SELECT s.session_id, s.course_code, s.started_at, s.expires_at, s.active,
-                      c.course_title,
+                      c.course_title, s.lecturer_id,
                       COUNT(ar.id) as attendance_count
                FROM sessions s
                JOIN courses c ON c.course_code = s.course_code
                LEFT JOIN attendance_records ar ON ar.session_id = s.session_id
                WHERE s.session_id = %s
-               GROUP BY s.session_id, c.course_title""",
+               GROUP BY s.session_id, c.course_title, s.lecturer_id""",
             (session_id,)
         )
         row = cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        sid, cc, started, expires, active, title, count = row
+        sid, cc, started, expires, active, title, lecturer_id, count = row
+        role = actor.get("role")
 
-        # Fetch attendance list
-        cur.execute(
-            """SELECT ar.matric_number, st.full_name, ar.matched_at,
-                      ar.similarity_distance, ar.liveness_ear_score,
-                      ar.liveness_rppg_score, ar.method, ar.synced_from_client
-               FROM attendance_records ar
-               JOIN students st ON st.matric_number = ar.matric_number
-               WHERE ar.session_id = %s
-               ORDER BY ar.matched_at ASC""",
-            (session_id,)
-        )
+        if role == "lecturer" and lecturer_id != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not own this session")
+
+        # Fetch attendance list. Students only ever see their own record.
+        if role == "student":
+            matric = actor.get("matric_number")
+            if not matric:
+                raise HTTPException(status_code=400, detail="No matric_number in token payload")
+            cur.execute(
+                "SELECT 1 FROM course_enrollments WHERE matric_number = %s AND course_code = %s",
+                (matric, cc),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="You are not enrolled in this course")
+            cur.execute(
+                """SELECT ar.matric_number, st.full_name, ar.matched_at,
+                          ar.similarity_distance, ar.liveness_ear_score,
+                          ar.liveness_rppg_score, ar.method, ar.synced_from_client
+                   FROM attendance_records ar
+                   JOIN students st ON st.matric_number = ar.matric_number
+                   WHERE ar.session_id = %s AND ar.matric_number = %s
+                   ORDER BY ar.matched_at ASC""",
+                (session_id, matric),
+            )
+        else:
+            cur.execute(
+                """SELECT ar.matric_number, st.full_name, ar.matched_at,
+                          ar.similarity_distance, ar.liveness_ear_score,
+                          ar.liveness_rppg_score, ar.method, ar.synced_from_client
+                   FROM attendance_records ar
+                   JOIN students st ON st.matric_number = ar.matric_number
+                   WHERE ar.session_id = %s
+                   ORDER BY ar.matched_at ASC""",
+                (session_id,),
+            )
         records = [
             {
                 "matric_number": r[0], "full_name": r[1],
@@ -286,6 +316,16 @@ def end_session(
     try:
         cur = conn.cursor()
         cur.execute(
+            "SELECT lecturer_id FROM sessions WHERE session_id = %s",
+            (session_id,)
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if actor.get("role") != "admin" and row[0] != int(actor["sub"]):
+            raise HTTPException(status_code=403, detail="You do not own this session")
+
+        cur.execute(
             "UPDATE sessions SET active = FALSE, ended_at = %s WHERE session_id = %s RETURNING session_id",
             (datetime.now(timezone.utc), session_id)
         )
@@ -300,9 +340,10 @@ def end_session(
         return {"status": "ended", "session_id": session_id, "presence_summary": summary}
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to end session")
+        raise HTTPException(status_code=500, detail="Could not end session.")
     finally:
         release_connection(conn)
 
@@ -310,7 +351,10 @@ def end_session(
 # -- Attendance Marking ----------------------------------------
 
 @router.post("/attendance/mark")
-def mark_attendance(req: AttendanceMarkRequest):
+def mark_attendance(
+    req: AttendanceMarkRequest,
+    actor: dict = Depends(require_roles("student", "admin")),
+):
     """
     Submit an attendance record.
     - Verifies the session QR signature (tamper-proof)
@@ -384,6 +428,17 @@ def mark_attendance(req: AttendanceMarkRequest):
         matched_matric   = best_match["matric_number"]
         similarity_distance = 1.0 - best_sim
 
+        # A signed-in student may only create a record for themselves. Without
+        # this check any authenticated user could submit a photo of a classmate
+        # and mark that person present.
+        if actor.get("role") != "admin":
+            actor_matric = actor.get("matric_number")
+            if not actor_matric or actor_matric != matched_matric:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Detected face does not match the signed-in student",
+                )
+
         # Iris distance (supplementary: used for twin disambiguation logging)
         iris_dist = None
         if req.iris_distance is not None:
@@ -410,8 +465,9 @@ def mark_attendance(req: AttendanceMarkRequest):
             )
             result_row = cur.fetchone()
             already_marked = result_row is None
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
+        except Exception:
+            logger.exception("Failed to insert attendance record")
+            raise HTTPException(status_code=500, detail="Could not record attendance.")
 
         # 7. Log sync if from offline queue
         if req.synced_from_client and req.client_uuid:
@@ -433,22 +489,26 @@ def mark_attendance(req: AttendanceMarkRequest):
 
     except HTTPException:
         conn.rollback(); raise
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Failed to mark attendance")
+        raise HTTPException(status_code=500, detail="Could not record attendance.")
     finally:
         release_connection(conn)
 
 
 @router.post("/attendance/sync")
-def sync_batch(req: SyncBatchRequest):
+def sync_batch(
+    req: SyncBatchRequest,
+    actor: dict = Depends(require_roles("student", "admin")),
+):
     """Bulk sync offline attendance records from a client device."""
     results = []
     for record in req.records:
         record.synced_from_client = True
         record.client_uuid = req.client_uuid
         try:
-            res = mark_attendance(record)
+            res = mark_attendance(record, actor)
             results.append({"status": "ok", **res})
         except HTTPException as e:
             results.append({"status": "error", "detail": e.detail,
@@ -466,37 +526,85 @@ def get_course_embeddings(
     actor: dict = Depends(require_roles("lecturer", "admin", "student"))
 ):
     """
-    Return all 1024-dim face embeddings for enrolled students in a course.
-    Used to pre-cache embeddings on client device for offline matching.
-    NDPR: returns only mathematical vectors, no raw biometric images.
+    Return 1024-dim face embeddings for enrolled students in a course, used to
+    pre-cache vectors on the client for offline matching.
+
+    Authorisation:
+      * admin    - any course, full payload
+      * lecturer - only courses they own, full payload
+      * student  - only courses they are enrolled in, and *without* iris or
+                   behavioural profiles (only the face vector is needed for
+                   client-side matching). This limits biometric exposure.
     """
+    role = actor.get("role")
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute(
-            """SELECT s.matric_number, s.full_name, s.embedding, s.iris_embedding,
-                      s.high_similarity_flag, s.behavioural_profile
-               FROM students s
-               JOIN course_enrollments ce ON ce.matric_number = s.matric_number
-               WHERE ce.course_code = %s""",
-            (course_code,)
-        )
-        rows = cur.fetchall()
-        cur.close()
-        return {
-            "course_code": course_code,
-            "count": len(rows),
-            "embeddings": [
+
+        if role == "lecturer":
+            cur.execute(
+                "SELECT 1 FROM courses WHERE course_code = %s AND lecturer_id = %s",
+                (course_code, int(actor["sub"])),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="You do not teach this course")
+        elif role == "student":
+            matric = actor.get("matric_number")
+            if not matric:
+                raise HTTPException(status_code=400, detail="No matric_number in token payload")
+            cur.execute(
+                "SELECT 1 FROM course_enrollments WHERE course_code = %s AND matric_number = %s",
+                (course_code, matric),
+            )
+            if not cur.fetchone():
+                raise HTTPException(status_code=403, detail="You are not enrolled in this course")
+
+        if role == "student":
+            cur.execute(
+                """SELECT s.matric_number, s.full_name, s.embedding,
+                          s.high_similarity_flag
+                   FROM students s
+                   JOIN course_enrollments ce ON ce.matric_number = s.matric_number
+                   WHERE ce.course_code = %s""",
+                (course_code,)
+            )
+            rows = cur.fetchall()
+            embeddings = [
                 {
-                    "matric_number":       r[0],
-                    "full_name":           r[1],
-                    "embedding":           r[2],
-                    "iris_embedding":      r[3],
+                    "matric_number":        r[0],
+                    "full_name":            r[1],
+                    "embedding":            r[2],
+                    "high_similarity_flag": r[3],
+                }
+                for r in rows
+            ]
+        else:
+            cur.execute(
+                """SELECT s.matric_number, s.full_name, s.embedding, s.iris_embedding,
+                          s.high_similarity_flag, s.behavioural_profile
+                   FROM students s
+                   JOIN course_enrollments ce ON ce.matric_number = s.matric_number
+                   WHERE ce.course_code = %s""",
+                (course_code,)
+            )
+            rows = cur.fetchall()
+            embeddings = [
+                {
+                    "matric_number":        r[0],
+                    "full_name":            r[1],
+                    "embedding":            r[2],
+                    "iris_embedding":       r[3],
                     "high_similarity_flag": r[4],
                     "behavioural_profile":  r[5],
                 }
                 for r in rows
             ]
+
+        cur.close()
+        return {
+            "course_code": course_code,
+            "count": len(embeddings),
+            "embeddings": embeddings,
         }
     finally:
         release_connection(conn)
